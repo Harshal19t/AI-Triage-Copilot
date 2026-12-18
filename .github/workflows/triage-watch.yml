@@ -57,20 +57,36 @@ jobs:
             exit 0
           fi
           git commit -m "chore: triage new issues (shadow mode)"
+          cp data/triage.db "$RUNNER_TEMP/mine.db"   # keep this run's results in case the push is rejected
 
           for attempt in 1 2 3; do
             if git push; then
               echo "Pushed on attempt $attempt."
               exit 0
             fi
-            echo "Push rejected (attempt $attempt) -- fetching and rebasing..."
+            echo "Push rejected (attempt $attempt) -- remote moved. Rebuilding on top of origin/main."
             git fetch origin main
-            if ! git rebase origin/main; then
-              git rebase --abort
-              echo "::error::Rebase hit a real conflict (likely two workflows writing data/triage.db at once)."
-              echo "::error::Not auto-resolving a binary-file conflict -- resolve manually: git pull --rebase, fix, push."
-              exit 1
+            # triage.db is binary, so git can't merge it. Take the remote copy (it holds the newest
+            # issues/docs tables) and copy this run's triaged_log rows into it. Rows are keyed by
+            # issue number, so INSERT OR IGNORE can't create duplicates.
+            git reset --hard origin/main
+            python - <<PY
+          import os, sqlite3
+          conn = sqlite3.connect("data/triage.db")
+          conn.execute("ATTACH ? AS mine", (os.path.join(os.environ["RUNNER_TEMP"], "mine.db"),))
+          conn.execute("""CREATE TABLE IF NOT EXISTS triaged_log (
+              number INTEGER PRIMARY KEY, triaged_at TEXT, labels TEXT, priority TEXT,
+              duplicate_confidence TEXT, likely_duplicate_of INTEGER, output TEXT)""")
+          conn.execute("INSERT OR IGNORE INTO triaged_log SELECT * FROM mine.triaged_log")
+          conn.commit()
+          print("Merged triaged_log rows:", conn.execute("SELECT COUNT(*) FROM triaged_log").fetchone()[0])
+          PY
+            git add data/triage.db
+            if git diff --cached --quiet; then
+              echo "Remote already has these results."
+              exit 0
             fi
+            git commit -m "chore: triage new issues (shadow mode)"
           done
           echo "::error::Failed to push after 3 attempts."
           exit 1
